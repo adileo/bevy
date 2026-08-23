@@ -214,6 +214,9 @@ pub fn extract_meshlet_mesh_entities(
         >,
     >,
     render_entities: &Entities,
+    // Last frame's (instance count, skipped count): a dip here is a black
+    // flash of every affected instance, so it deserves a log line.
+    mut prev_counts: Local<(u32, u32)>,
 ) {
     // Get instances query
     if system_state.is_none() {
@@ -235,6 +238,7 @@ pub fn extract_meshlet_mesh_entities(
 
     // Iterate over every instance
     // TODO: Switch to change events to not upload every instance every frame.
+    let mut skipped_not_loaded = 0u32;
     for (
         instance,
         meshlet_mesh,
@@ -259,6 +263,7 @@ pub fn extract_meshlet_mesh_entities(
         if asset_server.is_managed(meshlet_mesh.id())
             && !asset_server.is_loaded_with_dependencies(meshlet_mesh.id())
         {
+            skipped_not_loaded += 1;
             continue;
         }
 
@@ -280,6 +285,18 @@ pub fn extract_meshlet_mesh_entities(
             not_shadow_receiver,
             not_shadow_caster,
         );
+    }
+
+    // An instance missing from this frame's extraction renders NOTHING for the
+    // frame — on screen that is a black hole where the mesh was, with no error
+    // anywhere. Log every change so flashes can be correlated with the counts.
+    let counts = (instance_manager.scene_instance_count, skipped_not_loaded);
+    if counts != *prev_counts {
+        tracing::warn!(
+            "meshlet extract: {} instance(s) ({} skipped: asset not loaded; was {} / {})",
+            counts.0, counts.1, prev_counts.0, prev_counts.1,
+        );
+        *prev_counts = counts;
     }
 }
 
