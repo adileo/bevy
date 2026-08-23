@@ -33,10 +33,18 @@ fn fragment(
 #ifdef MESHLET_MESH_MATERIAL_PASS
     let in = resolve_vertex_output(frag_coord);
     let is_front = true;
+
+#ifdef BINDLESS
+    let slot = in.material_bind_group_slot;
+#endif  // BINDLESS
 #else   // MESHLET_MESH_MATERIAL_PASS
 
 #ifdef BINDLESS
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+#endif  // BINDLESS
+#endif  // MESHLET_MESH_MATERIAL_PASS
+
+#ifdef BINDLESS
     let flags = pbr_bindings::material_array[material_indices[slot].material].flags;
     let uv_transform = pbr_bindings::material_array[material_indices[slot].material].uv_transform;
 #else   // BINDLESS
@@ -44,6 +52,7 @@ fn fragment(
     let uv_transform = pbr_bindings::material.uv_transform;
 #endif  // BINDLESS
 
+#ifndef MESHLET_MESH_MATERIAL_PASS
     // If we're in the crossfade section of a visibility range, conditionally
     // discard the fragment according to the visibility pattern.
 #ifdef VISIBILITY_RANGE_DITHER

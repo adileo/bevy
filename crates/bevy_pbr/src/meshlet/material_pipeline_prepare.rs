@@ -380,7 +380,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
             };
 
             let entry_point = if fragment_shader == meshlet_pipelines.meshlet_mesh_material {
-                material_fragment.entry_point.clone()
+                Some("prepass_fragment".into())
             } else {
                 None
             };
