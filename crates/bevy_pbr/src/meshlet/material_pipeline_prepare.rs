@@ -24,7 +24,24 @@ use core::any::{Any, TypeId};
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`).
 #[derive(Component, Deref, DerefMut, Default)]
-pub struct MeshletViewMaterialsMainOpaquePass(pub Vec<(u32, CachedRenderPipelineId, BindGroup)>);
+pub struct MeshletViewMaterialsMainOpaquePass(pub Vec<MeshletViewMaterial>);
+
+/// One material to shade in a meshlet material pass.
+///
+/// The bind group is deliberately NOT stored here. These lists are built during
+/// `RenderSystems::Queue`, which runs *before* `PrepareBindGroups`: on any frame
+/// where a new material invalidated its bindless slab, `bind_group()` was still
+/// `None` at queue time, the material was skipped, and every meshlet instance
+/// using it rendered black for that frame — a visible flash on each material
+/// add anywhere in the app. Storing the (type id, group index) instead and
+/// resolving the bind group inside the render node (which runs after
+/// `PrepareBindGroups`) always sees the rebuilt bind group.
+pub struct MeshletViewMaterial {
+    pub material_id: u32,
+    pub pipeline_id: CachedRenderPipelineId,
+    pub type_id: core::any::TypeId,
+    pub group: crate::material_bind_groups::MaterialBindGroupIndex,
+}
 
 /// Prepare [`Material`] pipelines for [`MeshletMesh`](`super::MeshletMesh`) entities for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`),
 /// and register the material with [`InstanceManager`].
@@ -230,39 +247,29 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
                 zero_initialize_workgroup_memory: false,
             };
             let type_id = material_id.type_id();
-            let Some(material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
+            let Some(_material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
             else {
                 continue;
             };
+            let group = material.binding.group;
             let material_id = instance_manager.get_material_id(material_id);
 
             let pipeline_id = *cache.entry((view_key, type_id)).or_insert_with(|| {
                 pipeline_cache.queue_render_pipeline(pipeline_descriptor.clone())
             });
 
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
-            else {
-                continue;
-            };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
-            };
-
-            materials.push((material_id, pipeline_id, (*bind_group).clone()));
+            materials.push(MeshletViewMaterial { material_id, pipeline_id, type_id, group });
         }
     }
 }
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_prepass`](`super::meshlet_prepass`).
 #[derive(Component, Deref, DerefMut, Default)]
-pub struct MeshletViewMaterialsPrepass(pub Vec<(u32, CachedRenderPipelineId, BindGroup)>);
+pub struct MeshletViewMaterialsPrepass(pub Vec<MeshletViewMaterial>);
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_deferred_gbuffer_prepass`](`super::meshlet_deferred_gbuffer_prepass`).
 #[derive(Component, Deref, DerefMut, Default)]
-pub struct MeshletViewMaterialsDeferredGBufferPrepass(
-    pub Vec<(u32, CachedRenderPipelineId, BindGroup)>,
-);
+pub struct MeshletViewMaterialsDeferredGBufferPrepass(pub Vec<MeshletViewMaterial>);
 
 /// Prepare [`Material`] pipelines for [`MeshletMesh`](`super::MeshletMesh`) entities for use in [`meshlet_prepass`](`super::meshlet_prepass`),
 /// and [`meshlet_deferred_gbuffer_prepass`](`super::meshlet_deferred_gbuffer_prepass`) and register the material with [`InstanceManager`].
@@ -320,7 +327,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
-            let Some(material_bind_group_allocator) =
+            let Some(_material_bind_group_allocator) =
                 material_bind_group_allocators.get(&material_id.type_id())
             else {
                 continue;
@@ -422,6 +429,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
             };
 
             let type_id = material_id.type_id();
+            let group = material.binding.group;
             let material_id = instance_manager.get_material_id(material_id);
 
             let pipeline_id = *cache
@@ -430,16 +438,7 @@ pub fn prepare_material_meshlet_meshes_prepass(
                     pipeline_cache.queue_render_pipeline(pipeline_descriptor.clone())
                 });
 
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
-            else {
-                continue;
-            };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
-            };
-
-            let item = (material_id, pipeline_id, (*bind_group).clone());
+            let item = MeshletViewMaterial { material_id, pipeline_id, type_id, group };
             if view_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 deferred_materials.push(item);
             } else {
