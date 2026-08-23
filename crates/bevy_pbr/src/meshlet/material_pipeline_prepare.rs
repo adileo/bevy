@@ -421,10 +421,11 @@ pub fn prepare_material_meshlet_meshes_prepass(
                 ..default()
             };
 
+            let type_id = material_id.type_id();
             let material_id = instance_manager.get_material_id(material_id);
 
             let pipeline_id = *cache
-                .entry((view_key, material_id.type_id()))
+                .entry((view_key, type_id))
                 .or_insert_with(|| {
                     pipeline_cache.queue_render_pipeline(pipeline_descriptor.clone())
                 });
