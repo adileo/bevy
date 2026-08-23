@@ -49,6 +49,17 @@ pub struct ResourceManager {
     // TODO
     previous_depth_pyramids: EntityHashMap<TextureView>,
 
+    /// Per-view culling counter/dispatch buffers, recycled across frames.
+    ///
+    /// These used to be recreated with `create_buffer_with_data` for every view
+    /// on every frame (~16 buffers × N views × frame rate). Each wgpu buffer is
+    /// a live Metal/Vulkan allocation, and that churn showed up as hundreds of
+    /// MB of driver-side shmem growth. The buffers are all tiny and identical
+    /// in layout across views, so they are cached here by *view iteration
+    /// index* (not entity: shadow-view entities can be respawned) and reset to
+    /// their initial contents each frame via `Queue::write_buffer`.
+    view_cull_buffers: Vec<ViewCullBuffers>,
+
     // Bind group layouts
     pub clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor,
     pub clear_visibility_buffer_shadow_view_bind_group_layout: BindGroupLayoutDescriptor,
@@ -68,6 +79,122 @@ pub struct ResourceManager {
     pub material_shade_bind_group_layout: BindGroupLayoutDescriptor,
     pub fill_counts_bind_group_layout: BindGroupLayoutDescriptor,
     pub remap_1d_to_2d_dispatch_bind_group_layout: Option<BindGroupLayoutDescriptor>,
+}
+
+/// The per-view culling counter and indirect-dispatch buffers.
+///
+/// See [`ResourceManager::view_cull_buffers`] for why these are cached instead
+/// of recreated each frame. All buffers carry `COPY_DST` because their initial
+/// contents are now written with [`RenderQueue::write_buffer`] once per frame.
+#[derive(Clone)]
+struct ViewCullBuffers {
+    second_pass_count: Buffer,
+    second_pass_dispatch: Buffer,
+    first_bvh_cull_count_front: Buffer,
+    first_bvh_cull_dispatch_front: Buffer,
+    first_bvh_cull_count_back: Buffer,
+    first_bvh_cull_dispatch_back: Buffer,
+    second_bvh_cull_count_front: Buffer,
+    second_bvh_cull_dispatch_front: Buffer,
+    second_bvh_cull_count_back: Buffer,
+    second_bvh_cull_dispatch_back: Buffer,
+    front_meshlet_cull_count: Buffer,
+    front_meshlet_cull_dispatch: Buffer,
+    back_meshlet_cull_count: Buffer,
+    back_meshlet_cull_dispatch: Buffer,
+    visibility_buffer_software_raster_indirect_args: Buffer,
+    visibility_buffer_hardware_raster_indirect_args: Buffer,
+}
+
+impl ViewCullBuffers {
+    fn new(render_device: &RenderDevice) -> Self {
+        let count = |label: &'static str| {
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: size_of::<u32>() as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let dispatch = |label: &'static str| {
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: size_of::<DispatchIndirectArgs>() as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            second_pass_count: count("meshlet_second_pass_count"),
+            second_pass_dispatch: dispatch("meshlet_second_pass_dispatch"),
+            first_bvh_cull_count_front: count("meshlet_first_bvh_cull_count_front"),
+            first_bvh_cull_dispatch_front: dispatch("meshlet_first_bvh_cull_dispatch_front"),
+            first_bvh_cull_count_back: count("meshlet_first_bvh_cull_count_back"),
+            first_bvh_cull_dispatch_back: dispatch("meshlet_first_bvh_cull_dispatch_back"),
+            second_bvh_cull_count_front: count("meshlet_second_bvh_cull_count_front"),
+            second_bvh_cull_dispatch_front: dispatch("meshlet_second_bvh_cull_dispatch_front"),
+            second_bvh_cull_count_back: count("meshlet_second_bvh_cull_count_back"),
+            second_bvh_cull_dispatch_back: dispatch("meshlet_second_bvh_cull_dispatch_back"),
+            front_meshlet_cull_count: count("meshlet_front_meshlet_cull_count"),
+            front_meshlet_cull_dispatch: dispatch("meshlet_front_meshlet_cull_dispatch"),
+            back_meshlet_cull_count: count("meshlet_back_meshlet_cull_count"),
+            back_meshlet_cull_dispatch: dispatch("meshlet_back_meshlet_cull_dispatch"),
+            visibility_buffer_software_raster_indirect_args: dispatch(
+                "meshlet_visibility_buffer_software_raster_indirect_args",
+            ),
+            visibility_buffer_hardware_raster_indirect_args: render_device.create_buffer(
+                &BufferDescriptor {
+                    label: Some("meshlet_visibility_buffer_hardware_raster_indirect_args"),
+                    size: size_of::<DrawIndirectArgs>() as u64,
+                    usage: BufferUsages::STORAGE
+                        | BufferUsages::INDIRECT
+                        | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ),
+        }
+    }
+
+    /// Restore the initial contents the culling passes expect at frame start.
+    fn reset(&self, render_queue: &RenderQueue) {
+        let zero = bytemuck::bytes_of(&0u32);
+        let dispatch = DispatchIndirectArgs { x: 0, y: 1, z: 1 };
+        let dispatch = dispatch.as_bytes();
+        for b in [
+            &self.second_pass_count,
+            &self.first_bvh_cull_count_front,
+            &self.first_bvh_cull_count_back,
+            &self.second_bvh_cull_count_front,
+            &self.second_bvh_cull_count_back,
+            &self.front_meshlet_cull_count,
+            &self.back_meshlet_cull_count,
+        ] {
+            render_queue.write_buffer(b, 0, zero);
+        }
+        for b in [
+            &self.second_pass_dispatch,
+            &self.first_bvh_cull_dispatch_front,
+            &self.first_bvh_cull_dispatch_back,
+            &self.second_bvh_cull_dispatch_front,
+            &self.second_bvh_cull_dispatch_back,
+            &self.front_meshlet_cull_dispatch,
+            &self.back_meshlet_cull_dispatch,
+            &self.visibility_buffer_software_raster_indirect_args,
+        ] {
+            render_queue.write_buffer(b, 0, dispatch);
+        }
+        render_queue.write_buffer(
+            &self.visibility_buffer_hardware_raster_indirect_args,
+            0,
+            DrawIndirectArgs {
+                vertex_count: 128 * 3,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            }
+            .as_bytes(),
+        );
+    }
 }
 
 impl ResourceManager {
@@ -132,6 +259,8 @@ impl ResourceManager {
             ),
 
             previous_depth_pyramids: EntityHashMap::default(),
+
+            view_cull_buffers: Vec::new(),
 
             // TODO: Buffer min sizes
             clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor::new(
@@ -554,8 +683,29 @@ pub fn prepare_meshlet_per_frame_resources(
         }
     };
 
+    // Prune depth pyramids of views that no longer exist. Without this the map
+    // grew forever: shadow-view entities are respawned whenever a light toggles
+    // its shadow maps, and every stale entry pinned a whole mip chain alive.
+    resource_manager
+        .previous_depth_pyramids
+        .retain(|entity, _| views.contains(*entity));
+
+    let mut view_index = 0usize;
     for (view_entity, view, render_layers, (_, shadow_view)) in &views {
         let not_shadow_view = shadow_view.is_none();
+
+        // Recycled culling buffers for this view (see `view_cull_buffers`).
+        if resource_manager.view_cull_buffers.len() <= view_index {
+            resource_manager
+                .view_cull_buffers
+                .push(ViewCullBuffers::new(&render_device));
+        }
+        // Cloned out (buffers are refcounted handles) so the borrow on
+        // `resource_manager` ends here: the loop body below still needs it
+        // mutably for `previous_depth_pyramids`.
+        let cull_buffers = resource_manager.view_cull_buffers[view_index].clone();
+        cull_buffers.reset(&render_queue);
+        view_index += 1;
 
         let instance_visibility = instance_manager
             .view_instance_visibility
@@ -620,111 +770,24 @@ pub fn prepare_meshlet_per_frame_resources(
             },
         );
 
-        let second_pass_count = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("meshlet_second_pass_count"),
-            contents: bytemuck::bytes_of(&0u32),
-            usage: BufferUsages::STORAGE,
-        });
-        let second_pass_dispatch = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("meshlet_second_pass_dispatch"),
-            contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-        });
-
-        let first_bvh_cull_count_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_dispatch_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_count_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let first_bvh_cull_dispatch_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_first_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-
-        let second_bvh_cull_count_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_count_front"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_dispatch_front =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_dispatch_front"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_count_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_count_back"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            });
-        let second_bvh_cull_dispatch_back =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_second_bvh_cull_dispatch_back"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
-            });
-
-        let front_meshlet_cull_count =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_front_meshlet_cull_count"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE,
-            });
-        let front_meshlet_cull_dispatch =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_front_meshlet_cull_dispatch"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-        let back_meshlet_cull_count =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_back_meshlet_cull_count"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: BufferUsages::STORAGE,
-            });
-        let back_meshlet_cull_dispatch =
-            render_device.create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_back_meshlet_cull_dispatch"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-
-        let visibility_buffer_software_raster_indirect_args = render_device
-            .create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_visibility_buffer_software_raster_indirect_args"),
-                contents: DispatchIndirectArgs { x: 0, y: 1, z: 1 }.as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
-
-        let visibility_buffer_hardware_raster_indirect_args = render_device
-            .create_buffer_with_data(&BufferInitDescriptor {
-                label: Some("meshlet_visibility_buffer_hardware_raster_indirect_args"),
-                contents: DrawIndirectArgs {
-                    vertex_count: 128 * 3,
-                    instance_count: 0,
-                    first_vertex: 0,
-                    first_instance: 0,
-                }
-                .as_bytes(),
-                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT,
-            });
+        let second_pass_count = cull_buffers.second_pass_count.clone();
+        let second_pass_dispatch = cull_buffers.second_pass_dispatch.clone();
+        let first_bvh_cull_count_front = cull_buffers.first_bvh_cull_count_front.clone();
+        let first_bvh_cull_dispatch_front = cull_buffers.first_bvh_cull_dispatch_front.clone();
+        let first_bvh_cull_count_back = cull_buffers.first_bvh_cull_count_back.clone();
+        let first_bvh_cull_dispatch_back = cull_buffers.first_bvh_cull_dispatch_back.clone();
+        let second_bvh_cull_count_front = cull_buffers.second_bvh_cull_count_front.clone();
+        let second_bvh_cull_dispatch_front = cull_buffers.second_bvh_cull_dispatch_front.clone();
+        let second_bvh_cull_count_back = cull_buffers.second_bvh_cull_count_back.clone();
+        let second_bvh_cull_dispatch_back = cull_buffers.second_bvh_cull_dispatch_back.clone();
+        let front_meshlet_cull_count = cull_buffers.front_meshlet_cull_count.clone();
+        let front_meshlet_cull_dispatch = cull_buffers.front_meshlet_cull_dispatch.clone();
+        let back_meshlet_cull_count = cull_buffers.back_meshlet_cull_count.clone();
+        let back_meshlet_cull_dispatch = cull_buffers.back_meshlet_cull_dispatch.clone();
+        let visibility_buffer_software_raster_indirect_args =
+            cull_buffers.visibility_buffer_software_raster_indirect_args.clone();
+        let visibility_buffer_hardware_raster_indirect_args =
+            cull_buffers.visibility_buffer_hardware_raster_indirect_args.clone();
 
         let depth_pyramid = ViewDepthPyramid::new(
             &render_device,
