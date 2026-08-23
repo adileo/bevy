@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{MeshViewBindGroup, PrepassViewBindGroup};
 use bevy_camera::MainPassResolutionOverride;
+use tracing::warn as meshlet_warn;
 use bevy_camera::Viewport;
 use bevy_core_pipeline::prepass::{
     MotionVectorPrepass, PreviousViewUniformOffset, ViewPrepassTextures,
@@ -92,24 +93,42 @@ pub fn meshlet_main_opaque_pass(
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
     // 1 fullscreen triangle draw per material
+    // Diagnostics: any material skipped here leaves its pixels BLACK for this
+    // frame (the raster already wrote them to the visibility buffer). Count the
+    // reasons and say so — a silent skip is exactly the "random black flash"
+    // that cost days to track down.
+    let (mut skip_pipeline, mut skip_bind_group) = (0u32, 0u32);
     for m in meshlet_view_materials.iter() {
         // Il bind group si risolve QUI e non al queue time: i nodi girano dopo
         // `PrepareBindGroups`, quindi uno slab bindless appena ricostruito (per
         // un materiale aggiunto altrove) è già pronto. Risolverlo prima faceva
         // saltare il materiale per un frame — un flash nero su ogni istanza a
         // meshlet, a ogni `materials.add` di chiunque.
-        if instance_manager.material_present_in_scene(&m.material_id)
-            && let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id)
-            && let Some(bind_group) = allocators
-                .get(&m.type_id)
-                .and_then(|a| a.get(m.group))
-                .and_then(|g| g.bind_group())
-        {
-            let x = m.material_id * 3;
-            render_pass.set_render_pipeline(material_pipeline);
-            render_pass.set_bind_group(3, bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
+        if !instance_manager.material_present_in_scene(&m.material_id) {
+            continue;
         }
+        let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id) else {
+            skip_pipeline += 1;
+            continue;
+        };
+        let Some(bind_group) = allocators
+            .get(&m.type_id)
+            .and_then(|a| a.get(m.group))
+            .and_then(|g| g.bind_group())
+        else {
+            skip_bind_group += 1;
+            continue;
+        };
+        let x = m.material_id * 3;
+        render_pass.set_render_pipeline(material_pipeline);
+        render_pass.set_bind_group(3, bind_group, &[]);
+        render_pass.draw(x..(x + 3), 0..1);
+    }
+    if skip_pipeline + skip_bind_group > 0 {
+        meshlet_warn!(
+            "meshlet shade: {} material(s) skipped this frame (pipeline not ready: {}, bind group missing: {}) — their pixels render black",
+            skip_pipeline + skip_bind_group, skip_pipeline, skip_bind_group,
+        );
     }
 }
 
@@ -213,24 +232,42 @@ pub fn meshlet_prepass(
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
     // 1 fullscreen triangle draw per material
+    // Diagnostics: any material skipped here leaves its pixels BLACK for this
+    // frame (the raster already wrote them to the visibility buffer). Count the
+    // reasons and say so — a silent skip is exactly the "random black flash"
+    // that cost days to track down.
+    let (mut skip_pipeline, mut skip_bind_group) = (0u32, 0u32);
     for m in meshlet_view_materials.iter() {
         // Il bind group si risolve QUI e non al queue time: i nodi girano dopo
         // `PrepareBindGroups`, quindi uno slab bindless appena ricostruito (per
         // un materiale aggiunto altrove) è già pronto. Risolverlo prima faceva
         // saltare il materiale per un frame — un flash nero su ogni istanza a
         // meshlet, a ogni `materials.add` di chiunque.
-        if instance_manager.material_present_in_scene(&m.material_id)
-            && let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id)
-            && let Some(bind_group) = allocators
-                .get(&m.type_id)
-                .and_then(|a| a.get(m.group))
-                .and_then(|g| g.bind_group())
-        {
-            let x = m.material_id * 3;
-            render_pass.set_render_pipeline(material_pipeline);
-            render_pass.set_bind_group(3, bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
+        if !instance_manager.material_present_in_scene(&m.material_id) {
+            continue;
         }
+        let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id) else {
+            skip_pipeline += 1;
+            continue;
+        };
+        let Some(bind_group) = allocators
+            .get(&m.type_id)
+            .and_then(|a| a.get(m.group))
+            .and_then(|g| g.bind_group())
+        else {
+            skip_bind_group += 1;
+            continue;
+        };
+        let x = m.material_id * 3;
+        render_pass.set_render_pipeline(material_pipeline);
+        render_pass.set_bind_group(3, bind_group, &[]);
+        render_pass.draw(x..(x + 3), 0..1);
+    }
+    if skip_pipeline + skip_bind_group > 0 {
+        meshlet_warn!(
+            "meshlet shade: {} material(s) skipped this frame (pipeline not ready: {}, bind group missing: {}) — their pixels render black",
+            skip_pipeline + skip_bind_group, skip_pipeline, skip_bind_group,
+        );
     }
 }
 
@@ -338,23 +375,41 @@ pub fn meshlet_deferred_gbuffer_prepass(
     render_pass.set_bind_group(2, meshlet_material_shade_bind_group, &[]);
 
     // 1 fullscreen triangle draw per material
+    // Diagnostics: any material skipped here leaves its pixels BLACK for this
+    // frame (the raster already wrote them to the visibility buffer). Count the
+    // reasons and say so — a silent skip is exactly the "random black flash"
+    // that cost days to track down.
+    let (mut skip_pipeline, mut skip_bind_group) = (0u32, 0u32);
     for m in meshlet_view_materials.iter() {
         // Il bind group si risolve QUI e non al queue time: i nodi girano dopo
         // `PrepareBindGroups`, quindi uno slab bindless appena ricostruito (per
         // un materiale aggiunto altrove) è già pronto. Risolverlo prima faceva
         // saltare il materiale per un frame — un flash nero su ogni istanza a
         // meshlet, a ogni `materials.add` di chiunque.
-        if instance_manager.material_present_in_scene(&m.material_id)
-            && let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id)
-            && let Some(bind_group) = allocators
-                .get(&m.type_id)
-                .and_then(|a| a.get(m.group))
-                .and_then(|g| g.bind_group())
-        {
-            let x = m.material_id * 3;
-            render_pass.set_render_pipeline(material_pipeline);
-            render_pass.set_bind_group(3, bind_group, &[]);
-            render_pass.draw(x..(x + 3), 0..1);
+        if !instance_manager.material_present_in_scene(&m.material_id) {
+            continue;
         }
+        let Some(material_pipeline) = pipeline_cache.get_render_pipeline(m.pipeline_id) else {
+            skip_pipeline += 1;
+            continue;
+        };
+        let Some(bind_group) = allocators
+            .get(&m.type_id)
+            .and_then(|a| a.get(m.group))
+            .and_then(|g| g.bind_group())
+        else {
+            skip_bind_group += 1;
+            continue;
+        };
+        let x = m.material_id * 3;
+        render_pass.set_render_pipeline(material_pipeline);
+        render_pass.set_bind_group(3, bind_group, &[]);
+        render_pass.draw(x..(x + 3), 0..1);
+    }
+    if skip_pipeline + skip_bind_group > 0 {
+        meshlet_warn!(
+            "meshlet shade: {} material(s) skipped this frame (pipeline not ready: {}, bind group missing: {}) — their pixels render black",
+            skip_pipeline + skip_bind_group, skip_pipeline, skip_bind_group,
+        );
     }
 }
